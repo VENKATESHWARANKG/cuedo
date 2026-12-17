@@ -1,0 +1,9 @@
+{
+  "name": "company-meals",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Weekly meal list for a company: the admin posts the menu, staff say whether they need each day's meal.",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
