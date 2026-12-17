@@ -19,14 +19,21 @@ const PUBLIC = path.join(__dirname, "public");
 // With both Supabase values set, the data is kept in that database; otherwise in data.json.
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim();
 const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_KEY || "").trim();
-if (Boolean(SUPABASE_URL) !== Boolean(SUPABASE_KEY)) {
+if (Boolean(SUPABASE_URL) !== Boolean(SUPABASE_KEY) && require.main === module) {
   console.error("Set both SUPABASE_URL and SUPABASE_SERVICE_KEY, or neither.");
   process.exit(1);
 }
-const database = SUPABASE_URL ? require("./supabase").connect(SUPABASE_URL, SUPABASE_KEY) : null;
+const ON_VERCEL = Boolean(process.env.VERCEL); // there the disk is read-only, so the database is required
+const database = SUPABASE_URL && SUPABASE_KEY ? require("./supabase").connect(SUPABASE_URL, SUPABASE_KEY) : null;
 const SESSION_DAYS = 30;
 
 // ---------- data ----------
+
+/**
+ * An id for a new user, item, pack or complaint. Several copies of the server may share one database,
+ * so ids are random, not counted; they start with the time, so newer ids sort after older ones.
+ */
+const newId = () => Date.now().toString(36) + crypto.randomBytes(4).toString("hex");
 
 const hashPassword = (password, salt) => crypto.scryptSync(String(password), salt, 32).toString("hex");
 
@@ -103,9 +110,8 @@ function upgrade(data) {
   return data;
 }
 
-// With a database, save() only notes that something changed; flush() writes it before the request is answered.
+// With a database, save() only notes that something changed; the change is written before the request is answered.
 let unsaved = false;
-let saving = Promise.resolve();
 
 function save() {
   if (database) return void (unsaved = true);
@@ -114,15 +120,48 @@ function save() {
   fs.renameSync(tmp, DATA_FILE);
 }
 
-/** Resolves once the database holds every change made so far. Changes are written one batch at a time. */
-function flush() {
-  if (!unsaved) return Promise.resolve();
-  unsaved = false;
-  saving = saving.catch(() => {}).then(() => database.sync(db)).catch((err) => {
-    unsaved = true; // try again with the next change
-    throw err;
+/** Reads the data from the database. An empty database is started from data.json, if there is one. */
+async function loadFromDatabase() {
+  db = await database.load();
+  if (db) return;
+  const fromFile = ON_VERCEL ? null : readDataFile();
+  db = upgrade(fromFile ?? freshData());
+  await database.sync(db);
+  console.log(fromFile ? `Copied ${DATA_FILE} into the Supabase database.` : "Started a new Supabase database.");
+}
+
+// Requests that use the database take turns, so each one works on the latest data.
+let turn = Promise.resolve();
+function inTurn(work) {
+  const result = turn.then(work);
+  turn = result.catch(() => {});
+  return result;
+}
+
+/**
+ * Answers one API request. With a database, the data is read fresh for every request and what
+ * the request changed is written back, so several copies of the server can share one database.
+ */
+function answerApi(req, res, url) {
+  if (!database) {
+    if (!db) fail(500, "This site has no database yet. Set SUPABASE_URL and SUPABASE_SERVICE_KEY in the project's environment variables, then redeploy.");
+    return handleApi(req, res, url);
+  }
+  return inTurn(async () => {
+    await loadFromDatabase().catch((err) => {
+      console.error(err.message);
+      fail(503, "Could not reach the database. Please try again.");
+    });
+    unsaved = false;
+    const result = await handleApi(req, res, url);
+    if (unsaved) {
+      await database.sync(db).catch((err) => {
+        console.error(err.message);
+        fail(503, "Could not save to the database. Please try again.");
+      });
+    }
+    return result;
   });
-  return saving;
 }
 
 const weekdayOf = (date) => (new Date(date + "T00:00").getDay() + 6) % 7;
@@ -396,7 +435,7 @@ async function handleApi(req, res, url) {
     const text = String(body.text ?? "").trim().slice(0, 500);
     if (!item) fail(400, "This item is no longer on the list. Reload the page.");
     if (!text) fail(400, "Write what was wrong.");
-    db.complaints.unshift({ id: String(db.nextId++), itemId: item.id, itemName: item.name, userId: session.userId, userName: session.name, text, at: Date.now(), resolved: false });
+    db.complaints.unshift({ id: newId(), itemId: item.id, itemName: item.name, userId: session.userId, userName: session.name, text, at: Date.now(), resolved: false });
     save();
     return catalog(session);
   }
@@ -415,7 +454,7 @@ async function handleApi(req, res, url) {
       const name = cleanName(body.name);
       if (!name) fail(400, "Enter the item's name.");
       if (db.items.some((i) => sameName(i.name, name))) fail(400, "This item is already in the list.");
-      db.items.push({ id: String(db.nextId++), name, type });
+      db.items.push({ id: newId(), name, type });
       db.items.sort((a, b) => a.name.localeCompare(b.name));
     }
     save();
@@ -431,7 +470,7 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "POST /api/packs") {
-    db.packs.push({ id: String(db.nextId++), ...readPack(body) });
+    db.packs.push({ id: newId(), ...readPack(body) });
     save();
     return catalog(session);
   }
@@ -480,7 +519,7 @@ async function handleApi(req, res, url) {
     if (!name) fail(400, "Enter the person's name.");
     if (!mobile) fail(400, "Enter a valid mobile number.");
     if (db.users.some((u) => u.mobile === mobile)) fail(400, "This mobile number is already in the list.");
-    db.users.push({ id: String(db.nextId++), name, mobile });
+    db.users.push({ id: newId(), name, mobile });
     db.users.sort((a, b) => a.name.localeCompare(b.name));
     save();
     return { users: db.users };
@@ -559,7 +598,8 @@ function serveFile(res, pathname) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+/** Answers one request: a file from public/, or the API. */
+async function handler(req, res) {
   let url;
   try {
     url = new URL(req.url, "http://localhost");
@@ -567,13 +607,11 @@ const server = http.createServer(async (req, res) => {
   } catch {
     return void res.writeHead(400).end();
   }
+  // On Vercel, vercel.json sends /api/<name> here and passes <name> along.
+  if (url.searchParams.has("__path")) url.pathname = "/api/" + url.searchParams.get("__path");
   if (!url.pathname.startsWith("/api/")) return serveFile(res, url.pathname);
   try {
-    const result = await handleApi(req, res, url);
-    await flush().catch((err) => {
-      console.error(err.message);
-      fail(503, "Could not save to the database. Please try again.");
-    });
+    const result = await answerApi(req, res, url);
     res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(JSON.stringify(result));
   } catch (err) {
@@ -581,26 +619,23 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(err.status || 500, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: err instanceof HttpError ? err.message : "Something went wrong." }));
   }
-});
+}
 
 async function start() {
-  if (database) {
-    db = await database.load();
-    if (!db) {
-      // An empty database: start it with what data.json holds, if there is one.
-      const fromFile = readDataFile();
-      db = upgrade(fromFile ?? freshData());
-      await database.sync(db);
-      console.log(fromFile ? `Copied ${DATA_FILE} into the Supabase database.` : "Started a new Supabase database.");
-    }
-  } else {
+  if (database) await loadFromDatabase(); // fail now, not on the first request, if the database is not set up
+  else {
     db = upgrade(readDataFile() ?? freshData());
     save();
   }
-  server.listen(PORT, () => console.log(`Company Meals is running at http://localhost:${PORT} (data in ${database ? "Supabase" : DATA_FILE})`));
+  http.createServer(handler).listen(PORT, () => console.log(`Company Meals is running at http://localhost:${PORT} (data in ${database ? "Supabase" : DATA_FILE})`));
 }
 
-start().catch((err) => {
-  console.error(err.message);
-  process.exit(1);
-});
+// Run directly (node server.js), this is a server. On Vercel, api/index.js hands each request to handler().
+if (require.main === module) {
+  start().catch((err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = handler;

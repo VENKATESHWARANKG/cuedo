@@ -1,11 +1,13 @@
 // Keeps the data in a Supabase (Postgres) database instead of data.json.
 // The tables are in supabase/schema.sql. No dependencies: it talks to Supabase's REST API.
 //
-// The server still works on the data in memory. load() reads everything once at start;
-// sync() then writes only the rows that changed since the last time.
-// So run one copy of the server per database.
+// The server works on a copy of the data in memory. load() reads everything, and
+// sync() then writes only the rows that changed since that load.
 
 const iso = (ms) => new Date(ms).toISOString();
+
+/** Oldest first. Ids were once counted (1, 2, 3...) and now start with the time they were made. */
+const byId = (a, b) => (/^\d+$/.test(a.id) && /^\d+$/.test(b.id) ? Number(a.id) - Number(b.id) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /** How the data maps to tables. A table comes after the tables it refers to. */
 const TABLES = [
@@ -130,10 +132,10 @@ function connect(url, key) {
           itemIds: packItems.filter((x) => x.pack_id === p.id).sort((a, b) => a.sort_order - b.sort_order).map((x) => x.item_id),
           days: p.days
         }))
-        .sort((a, b) => Number(a.id) - Number(b.id)),
+        .sort(byId),
       complaints: complaints
         .map((c) => ({ id: c.id, itemId: c.item_id, itemName: c.item_name, userId: c.user_id, userName: c.user_name, text: c.text, at: Date.parse(c.created_at), resolved: c.resolved }))
-        .sort((a, b) => b.at - a.at || Number(b.id) - Number(a.id)),
+        .sort((a, b) => b.at - a.at || byId(b, a)),
       choices: {},
       sessions: {},
       nextId: Number(s.next_id)
